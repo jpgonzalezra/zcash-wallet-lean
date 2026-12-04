@@ -1,0 +1,330 @@
+diff --git a/zcash_client_sqlite/src/wallet/orchard.rs b/zcash_client_sqlite/src/wallet/orchard.rs
+index 6564a1ae1f..a8719fc1fe 100644
+--- a/zcash_client_sqlite/src/wallet/orchard.rs
++++ b/zcash_client_sqlite/src/wallet/orchard.rs
+@@ -2122,6 +2122,325 @@ pub(crate) mod tests {
+             .unwrap()
+         }
+ 
++        fn describe_proposal<FeeRuleT, NoteRef>(
++            proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, NoteRef>,
++        ) -> String {
++            let step = &proposal.steps().head;
++            let payment = step
++                .transaction_request()
++                .payments()
++                .get(&0)
++                .and_then(|payment| payment.amount())
++                .map_or(0, u64::from);
++            let change: Vec<String> = step
++                .balance()
++                .proposed_change()
++                .iter()
++                .map(|change| format!("{}:{}", change.output_pool(), u64::from(change.value())))
++                .collect();
++            format!(
++                "funded payment={payment} orchard_inputs={} ironwood_inputs={} fee={} change={}",
++                proposal.input_count_in_pool(PoolType::ORCHARD),
++                proposal.input_count_in_pool(PoolType::IRONWOOD),
++                u64::from(step.balance().fee_required()),
++                change.join(",").replace(' ', "")
++            )
++        }
++
++        fn describe_error<DE, TE, SE, FE, CE, N>(
++            error: &zcash_client_backend::data_api::error::Error<DE, TE, SE, FE, CE, N>,
++        ) -> String
++        where
++            zcash_client_backend::data_api::error::Error<DE, TE, SE, FE, CE, N>: std::fmt::Debug,
++        {
++            use zcash_client_backend::data_api::error::Error;
++            match error {
++                Error::InsufficientFunds {
++                    available,
++                    required,
++                } => format!(
++                    "insufficient required={} available={}",
++                    u64::from(*required),
++                    u64::from(*available)
++                ),
++                Error::NoPaymentWithinAmount { smallest_debit, .. } => format!(
++                    "nopayment smallest_debit={}",
++                    smallest_debit.map_or(0, u64::from)
++                ),
++                other => format!("other {other:?}").replace('\n', " "),
++            }
++        }
++
++        // One line per amount for an ordinary transfer of `amount` and for a fee-included
++        // transfer of `amount`, from a wallet of `notes` received oldest first.
++        fn print_answer_table(
++            network_label: &str,
++            network: LocalNetwork,
++            notes: &[(ShieldedPool, u64)],
++            amount_step: u64,
++        ) {
++            let mut st = TestBuilder::new()
++                .with_network(network)
++                .with_data_store_factory(TestDbFactory::default())
++                .with_block_cache(BlockCache::new())
++                .with_account_from_sapling_activation(BlockHash([0; 32]))
++                .build();
++            let account_id = st.test_account().cloned().unwrap().id();
++
++            for (pool, value) in notes {
++                let value = Zatoshis::from_u64(*value).unwrap();
++                let (height, _, _) = match pool {
++                    ShieldedPool::Ironwood => st.generate_next_block(
++                        &IronwoodFvk(OrchardPoolTester::test_account_fvk(&st)),
++                        AddressType::DefaultExternal,
++                        value,
++                    ),
++                    ShieldedPool::Orchard => st.generate_next_block(
++                        &OrchardPoolTester::test_account_fvk(&st),
++                        AddressType::DefaultExternal,
++                        value,
++                    ),
++                    ShieldedPool::Sapling => panic!("no Sapling notes in this table"),
++                };
++                st.scan_cached_blocks(height, 1);
++            }
++
++            let wallet_label: Vec<String> = notes
++                .iter()
++                .map(|(pool, value)| {
++                    format!(
++                        "{}{value}",
++                        if *pool == ShieldedPool::Ironwood {
++                            'I'
++                        } else {
++                            'O'
++                        }
++                    )
++                })
++                .collect();
++            let wallet_label = wallet_label.join(",");
++            let balance: u64 = notes.iter().map(|(_, value)| value).sum();
++            let network = st.network().clone();
++            let recipient = Address::from(OrchardPoolTester::sk_default_address(
++                &OrchardPoolTester::sk(&[0xf5; 32]),
++            ))
++            .to_zcash_address(&network);
++            let change_strategy = orchard_change_strategy();
++            let input_selector = GreedyInputSelector::new();
++
++            for amount in (1..=balance / amount_step).map(|step| step * amount_step) {
++                let ordinary = match st.propose_transfer(
++                    account_id,
++                    &input_selector,
++                    &change_strategy,
++                    orchard_payment_request(&network, amount),
++                    ConfirmationsPolicy::MIN,
++                ) {
++                    Ok(proposal) => describe_proposal(&proposal),
++                    Err(error) => describe_error(&error),
++                };
++                println!("TABLE {network_label} {wallet_label} {amount} ordinary {ordinary}");
++
++                let fee_included = match st.propose_fee_included_transfer(
++                    account_id,
++                    &change_strategy,
++                    recipient.clone(),
++                    None,
++                    Zatoshis::from_u64(amount).unwrap(),
++                    ConfirmationsPolicy::MIN,
++                    &SpendPolicy::default(),
++                    None,
++                    None,
++                ) {
++                    Ok(proposal) => describe_proposal(&proposal),
++                    Err(error) => describe_error(&error),
++                };
++                println!(
++                    "TABLE {network_label} {wallet_label} {amount} fee_included {fee_included}"
++                );
++            }
++        }
++
++        fn one_and_two_note_wallets(pool: ShieldedPool) -> Vec<Vec<(ShieldedPool, u64)>> {
++            let note_values = (6u64..=20).map(|thousands| thousands * 1000);
++            let mut wallets: Vec<Vec<(ShieldedPool, u64)>> = (21u64..=35)
++                .map(|thousands| vec![(pool, thousands * 1000)])
++                .collect();
++            for older in note_values.clone() {
++                wallets.push(vec![(pool, older)]);
++                for newer in note_values.clone() {
++                    wallets.push(vec![(pool, older), (pool, newer)]);
++                }
++            }
++            wallets
++        }
++
++        fn three_note_wallets(pool: ShieldedPool) -> Vec<Vec<(ShieldedPool, u64)>> {
++            let note_values = (6u64..=13).map(|thousands| thousands * 1000);
++            let mut wallets = vec![];
++            for oldest in note_values.clone() {
++                for middle in note_values.clone() {
++                    for newest in note_values.clone() {
++                        wallets.push(vec![(pool, oldest), (pool, middle), (pool, newest)]);
++                    }
++                }
++            }
++            wallets
++        }
++
++        fn print_answer_tables(
++            network_label: &str,
++            network: LocalNetwork,
++            wallets: Vec<Vec<(ShieldedPool, u64)>>,
++        ) {
++            for notes in wallets {
++                print_answer_table(network_label, network, &notes, 1000);
++            }
++        }
++
++        // The same wallets with every value divided by five, on a network where the fee
++        // reduction is in effect, so the marginal fee is 1,000 instead of 5,000.
++        fn print_reduced_fee_tables(wallets: Vec<Vec<(ShieldedPool, u64)>>) {
++            let activation = BlockHeight::from_u32(100_000);
++            let network = LocalNetwork {
++                nu7: Some(activation),
++                ..ironwood_active_network()
++            };
++            for notes in wallets {
++                let scaled: Vec<(ShieldedPool, u64)> = notes
++                    .iter()
++                    .map(|(pool, value)| (*pool, value / 5))
++                    .collect();
++                print_answer_table("reduced", network, &scaled, 200);
++            }
++        }
++
++        #[test]
++        #[ignore = "prints a table for comparison with the Lean model"]
++        fn answer_table_reduced_orchard_small() {
++            print_reduced_fee_tables(one_and_two_note_wallets(ShieldedPool::Orchard));
++        }
++
++        #[test]
++        #[ignore = "prints a table for comparison with the Lean model"]
++        fn answer_table_reduced_orchard_three() {
++            print_reduced_fee_tables(three_note_wallets(ShieldedPool::Orchard));
++        }
++
++        #[test]
++        #[ignore = "prints a table for comparison with the Lean model"]
++        fn answer_table_reduced_ironwood_small() {
++            print_reduced_fee_tables(one_and_two_note_wallets(ShieldedPool::Ironwood));
++        }
++
++        #[test]
++        #[ignore = "prints a table for comparison with the Lean model"]
++        fn answer_table_reduced_ironwood_three() {
++            print_reduced_fee_tables(three_note_wallets(ShieldedPool::Ironwood));
++        }
++
++        #[test]
++        #[ignore = "prints a table for comparison with the Lean model"]
++        fn answer_table_reduced_mixed() {
++            print_reduced_fee_tables(mixed_wallets());
++        }
++
++        #[test]
++        #[ignore = "prints a table for comparison with the Lean model"]
++        fn answer_table_orchard_before_nu6_3_small() {
++            print_answer_tables(
++                "before",
++                TestBuilder::<(), ()>::DEFAULT_NETWORK,
++                one_and_two_note_wallets(ShieldedPool::Orchard),
++            );
++        }
++
++        #[test]
++        #[ignore = "prints a table for comparison with the Lean model"]
++        fn answer_table_orchard_before_nu6_3_three() {
++            print_answer_tables(
++                "before",
++                TestBuilder::<(), ()>::DEFAULT_NETWORK,
++                three_note_wallets(ShieldedPool::Orchard),
++            );
++        }
++
++        #[test]
++        #[ignore = "prints a table for comparison with the Lean model"]
++        fn answer_table_orchard_after_nu6_3_small() {
++            print_answer_tables(
++                "after",
++                ironwood_active_network(),
++                one_and_two_note_wallets(ShieldedPool::Orchard),
++            );
++        }
++
++        #[test]
++        #[ignore = "prints a table for comparison with the Lean model"]
++        fn answer_table_orchard_after_nu6_3_three() {
++            print_answer_tables(
++                "after",
++                ironwood_active_network(),
++                three_note_wallets(ShieldedPool::Orchard),
++            );
++        }
++
++        #[test]
++        #[ignore = "prints a table for comparison with the Lean model"]
++        fn answer_table_ironwood_after_nu6_3_small() {
++            print_answer_tables(
++                "after",
++                ironwood_active_network(),
++                one_and_two_note_wallets(ShieldedPool::Ironwood),
++            );
++        }
++
++        #[test]
++        #[ignore = "prints a table for comparison with the Lean model"]
++        fn answer_table_ironwood_after_nu6_3_three() {
++            print_answer_tables(
++                "after",
++                ironwood_active_network(),
++                three_note_wallets(ShieldedPool::Ironwood),
++            );
++        }
++
++        fn mixed_wallets() -> Vec<Vec<(ShieldedPool, u64)>> {
++            use ShieldedPool::{Ironwood as I, Orchard as O};
++            let ironwood_values = [6000u64, 8000, 11000, 16000];
++            let orchard_values = [8000u64, 13000, 21000, 26000];
++            let mut wallets = vec![];
++            for ironwood_value in ironwood_values {
++                for orchard_value in orchard_values {
++                    wallets.push(vec![(I, ironwood_value), (O, orchard_value)]);
++                }
++            }
++            for (ironwood_value, orchard_value) in ironwood_values.into_iter().zip(orchard_values) {
++                wallets.push(vec![(O, orchard_value), (I, ironwood_value)]);
++            }
++            for older in ironwood_values {
++                for newer in ironwood_values {
++                    for orchard_value in orchard_values {
++                        wallets.push(vec![(I, older), (I, newer), (O, orchard_value)]);
++                    }
++                }
++            }
++            for ironwood_value in ironwood_values {
++                for older in orchard_values {
++                    for newer in orchard_values {
++                        wallets.push(vec![(I, ironwood_value), (O, older), (O, newer)]);
++                    }
++                }
++            }
++            wallets
++        }
++
++        #[test]
++        #[ignore = "prints a table for comparison with the Lean model"]
++        fn answer_table_mixed_after_nu6_3() {
++            print_answer_tables("after", ironwood_active_network(), mixed_wallets());
++        }
++
+         /// When the caller restricts the spend policy to the Orchard pool, input selection may
+         /// not cross into another pool to cover a shortfall: if the wallet's Orchard notes cannot
+         /// fund the payment on their own, the proposal fails with `InsufficientFunds` even though
